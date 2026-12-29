@@ -1,6 +1,14 @@
 import axios, { AxiosInstance } from "axios";
 import * as core from "@actions/core";
-import { SonarQubeSearchResponse, SonarQubeRule } from "./sonarqube-types";
+import {
+  RuleDescriptionSection,
+  SonarQubeSearchResponse,
+  SonarQubeRule,
+  SonarQubeIssue,
+  SonarQubeComponent,
+  SonarQubeHotspot,
+  SonarQubeImpact,
+} from "./sonarqube-types";
 import { ActionConfig } from "./config";
 import {
   SonarQubeError,
@@ -27,9 +35,28 @@ function toSonarQubeDate(value: Date | number): string {
 }
 const API_ENDPOINTS = {
   ISSUES_SEARCH: "/api/issues/search",
+  HOTSPOTS_SEARCH: "/api/hotspots/search",
   RULES_SHOW: "/api/rules/show",
   CE_COMPONENT: "/api/ce/component",
+  CE_TASK: "/api/ce/task",
+  PROJECT_ANALYSES: "/api/project_analyses/search",
 } as const;
+
+/**
+ * vulnerabilityProbability → SECURITY impact severity, which drives filters,
+ * stats and the SARIF security-severity. Unknown probabilities fall back to
+ * MEDIUM so a server surprise cannot produce an unscored hotspot.
+ */
+const HOTSPOT_IMPACT_BY_PROBABILITY: Partial<
+  Record<
+    SonarQubeHotspot["vulnerabilityProbability"],
+    SonarQubeImpact["severity"]
+  >
+> = {
+  HIGH: "HIGH",
+  MEDIUM: "MEDIUM",
+  LOW: "LOW",
+};
 
 const TASK_STATUS = {
   SUCCESS: "SUCCESS",
@@ -77,6 +104,27 @@ interface NormalizedResponse {
   rules: SonarQubeSearchResponse["rules"];
 }
 
+interface HotspotsSearchParams {
+  project: string;
+  ps: number;
+  p: number;
+  status?: string;
+  branch?: string;
+}
+
+interface NormalizedHotspots {
+  pagingTotal?: number;
+  hotspots: SonarQubeHotspot[];
+  components: SonarQubeComponent[];
+}
+
+/** Hotspots normalized to the issue model, with their rule details. */
+export interface HotspotCollection {
+  issues: SonarQubeIssue[];
+  components: SonarQubeComponent[];
+  rules: SonarQubeRule[];
+}
+
 type SonarApiErrorPayload = {
   errors?: Array<{ msg?: string }>;
 };
@@ -85,6 +133,16 @@ interface CollectedIssues {
   issues: SonarQubeSearchResponse["issues"];
   componentMap: Map<string, SonarQubeSearchResponse["components"][0]>;
   ruleMap: Map<string, SonarQubeSearchResponse["rules"][0]>;
+}
+
+interface CeTask {
+  status?: string;
+  analysisId?: string;
+}
+
+export interface LatestAnalysis {
+  key: string;
+  revision?: string;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -103,6 +161,25 @@ function normalizeToArray<T>(value: unknown): T[] {
     return Object.values(value) as T[];
   }
   return [];
+}
+
+function normalizeDescriptionSections(
+  value: unknown,
+): RuleDescriptionSection[] | undefined {
+  const sections = Array.isArray(value)
+    ? value
+    : isRecord(value) && Array.isArray(value.descriptionSections)
+      ? value.descriptionSections
+      : undefined;
+  if (!sections) return undefined;
+
+  const valid = sections.filter(
+    (section): section is RuleDescriptionSection =>
+      isRecord(section) &&
+      typeof section.key === "string" &&
+      typeof section.content === "string",
+  );
+  return valid.length > 0 ? valid : undefined;
 }
 
 function extractSonarErrors(payload: unknown): string | undefined {
@@ -160,6 +237,71 @@ function normalizeIssuesResponse(payload: unknown): NormalizedResponse {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeHotspotsResponse(payload: unknown): NormalizedHotspots {
+  const errorMsg = extractSonarErrors(payload);
+  if (errorMsg) {
+    throw createValidationError(`SonarQube API error: ${errorMsg}`, payload);
+  }
+
+  if (!isRecord(payload)) {
+    throw createValidationError(
+      "Unexpected response: expected JSON object from /api/hotspots/search",
+      typeof payload,
+    );
+  }
+
+  const paging = isRecord(payload.paging) ? payload.paging : undefined;
+  const pagingTotal =
+    paging && typeof paging.total === "number" ? paging.total : undefined;
+
+  const hotspots = normalizeToArray<SonarQubeHotspot>(payload.hotspots);
+  const components = normalizeToArray<SonarQubeComponent>(payload.components);
+
+  if (!Array.isArray(payload.hotspots) && hotspots.length === 0) {
+    const keys = Object.keys(payload).slice(0, 10).join(", ");
+    throw createValidationError(
+      `Unexpected response shape (missing 'hotspots'). Keys: ${keys}`,
+      payload,
+    );
+  }
+
+  return { pagingTotal, hotspots, components };
+}
+
+/**
+ * Normalize a Security Hotspot to the issue model so the severity filter,
+ * stats and SARIF conversion apply without special-casing. Severity comes only
+ * from the vulnerability probability — hotspots carry no legacy severity.
+ */
+function hotspotToIssue(hotspot: SonarQubeHotspot): SonarQubeIssue {
+  return {
+    key: hotspot.key,
+    type: "SECURITY_HOTSPOT",
+    // ruleKey is missing on older servers; fall back to the category, then key.
+    rule:
+      hotspot.ruleKey ??
+      (hotspot.securityCategory
+        ? `hotspot:${hotspot.securityCategory}`
+        : hotspot.key),
+    component: hotspot.component,
+    project: hotspot.project,
+    line: hotspot.line,
+    textRange: hotspot.textRange,
+    message: hotspot.message,
+    status: hotspot.status,
+    resolution: hotspot.resolution,
+    flows: hotspot.flows,
+    impacts: [
+      {
+        softwareQuality: "SECURITY",
+        severity:
+          HOTSPOT_IMPACT_BY_PROBABILITY[hotspot.vulnerabilityProbability] ??
+          "MEDIUM",
+      },
+    ],
+  };
 }
 
 /**
@@ -280,6 +422,167 @@ export class SonarQubeClient {
   }
 
   /**
+   * Fetch Security Hotspots via /api/hotspots/search and normalize them to the
+   * issue model so the severity filter, stats and SARIF conversion apply
+   * without special-casing. The endpoint is deprecated as of SonarQube 2026.4
+   * (hotspots become security issues there) but must stay opt-in until it is
+   * removed.
+   *
+   * Degrades to an empty list (with a warning) on 403 so a server without the
+   * endpoint does not break the export, including in pin mode.
+   */
+  async fetchHotspots(): Promise<HotspotCollection> {
+    core.info(`Fetching Security Hotspots for project: ${this.projectKey}`);
+
+    const hotspots: SonarQubeIssue[] = [];
+    const componentMap = new Map<string, SonarQubeComponent>();
+
+    let page = 1;
+    let total: number | undefined;
+
+    while (true) {
+      if (page > MAX_PAGES) {
+        if (this.config.pinToAnalysis) {
+          throw new SonarQubeError(
+            `Reached maximum page limit (${MAX_PAGES}) before all hotspots were fetched`,
+            "INCOMPLETE_FETCH",
+          );
+        }
+        core.warning(
+          `Reached maximum page limit (${MAX_PAGES}). Some hotspots may be missing.`,
+        );
+        break;
+      }
+
+      const params = this.buildHotspotsParams(page);
+      core.debug(`Fetching hotspots page ${page}: ${JSON.stringify(params)}`);
+
+      let normalized: NormalizedHotspots;
+      try {
+        const response = await this.withRetry(
+          () => this.client.get(API_ENDPOINTS.HOTSPOTS_SEARCH, { params }),
+          `fetching hotspots page ${page}`,
+        );
+        normalized = normalizeHotspotsResponse(response.data);
+      } catch (error) {
+        // The endpoint is deprecated in 2026.4 and may be denied or removed;
+        // warn and continue without hotspots instead of failing the export.
+        if (error instanceof SonarQubeError && error.statusCode === 403) {
+          core.warning(
+            "Security Hotspots request was denied (HTTP 403). " +
+              "/api/hotspots/search is deprecated in SonarQube 2026.4 or unavailable to this token. " +
+              "Continuing without hotspots.",
+          );
+          return { issues: [], components: [], rules: [] };
+        }
+        throw error instanceof SonarQubeError
+          ? error
+          : this.handleError(error, "fetching hotspots");
+      }
+
+      this._pagesFetched++;
+
+      if (page === 1) {
+        if (normalized.pagingTotal !== undefined) {
+          total = normalized.pagingTotal;
+          core.info(`Total hotspots to fetch: ${total}`);
+          if (total > SONARQUBE_MAX_RESULTS) {
+            if (this.config.pinToAnalysis) {
+              throw new SonarQubeError(
+                `Total hotspots (${total}) exceeds the API limit (${SONARQUBE_MAX_RESULTS}); a pinned export cannot be verified as complete`,
+                "INCOMPLETE_FETCH",
+              );
+            }
+            core.warning(
+              `Total hotspots (${total}) exceeds the API limit (${SONARQUBE_MAX_RESULTS}). ` +
+                `Only the first ${SONARQUBE_MAX_RESULTS} will be included.`,
+            );
+          }
+        } else {
+          core.warning(
+            "SonarQube response is missing paging.total for hotspots. " +
+              "Falling back to last-page heuristic (fetching until a page has " +
+              `fewer than ${MAX_PAGE_SIZE} results).`,
+          );
+        }
+      }
+
+      hotspots.push(...normalized.hotspots.map(hotspotToIssue));
+      this.mergeIntoMap(componentMap, normalized.components, "key");
+
+      if (total !== undefined) {
+        core.info(
+          `Progress: ${Math.min(hotspots.length, total)}/${total} hotspots`,
+        );
+        if (hotspots.length >= total) break;
+        // No progress against a known total: further pages will not help.
+        if (normalized.hotspots.length === 0) break;
+      } else {
+        core.info(
+          `Progress: ${hotspots.length} hotspots fetched (total unknown)`,
+        );
+        if (normalized.hotspots.length < MAX_PAGE_SIZE) break;
+      }
+      if (hotspots.length >= SONARQUBE_MAX_RESULTS) break;
+
+      page++;
+    }
+
+    if (this.config.pinToAnalysis) {
+      if (total === undefined) {
+        throw new SonarQubeError(
+          "SonarQube response is missing paging.total for hotspots; a pinned export cannot be verified as complete",
+          "INCOMPLETE_FETCH",
+        );
+      }
+      if (hotspots.length < total) {
+        throw new SonarQubeError(
+          `Collected ${hotspots.length} of ${total} hotspots`,
+          "INCOMPLETE_FETCH",
+        );
+      }
+    }
+
+    // SonarQube caps this endpoint at 10k results; keep the export bounded.
+    if (hotspots.length > SONARQUBE_MAX_RESULTS) {
+      core.warning(
+        `Truncating hotspots to the SonarQube API limit (${SONARQUBE_MAX_RESULTS}).`,
+      );
+      hotspots.length = SONARQUBE_MAX_RESULTS;
+    }
+
+    const ruleMap = new Map<string, SonarQubeRule>();
+    const { issues } = this.deduplicateCollected(
+      hotspots,
+      componentMap,
+      ruleMap,
+    );
+
+    // The endpoint returns no rules[]; fetch details like issue rules do.
+    const missingRuleKeys = this.findMissingRuleKeys(issues, ruleMap);
+    if (missingRuleKeys.length > 0) {
+      core.info(
+        `Fetching details for ${missingRuleKeys.length} hotspot rules...`,
+      );
+      await this.fetchRuleDetails(missingRuleKeys, ruleMap);
+
+      // /api/rules/show reports hotspot rules without a representative
+      // SECURITY impact, and the converter derives security-severity from
+      // rule.impacts — override them with each hotspot's probability.
+      for (const issue of issues) {
+        const rule = ruleMap.get(issue.rule);
+        if (rule && issue.impacts) rule.impacts = issue.impacts;
+      }
+    }
+
+    return {
+      issues,
+      components: Array.from(componentMap.values()),
+      rules: Array.from(ruleMap.values()),
+    };
+  }
+
+  /**
    * Apply a fixed delay before fetching issues
    * Alternative to waitForProcessing when lacking Execute Analysis permission
    */
@@ -289,6 +592,102 @@ export class SonarQubeClient {
 
     core.info(`Waiting ${processingDelay}s for analysis to complete...`);
     await sleep(processingDelay * 1000);
+  }
+
+  /**
+   * Wait for a specific compute-engine task and return its analysis ID.
+   *
+   * Unlike `waitForProcessing`, failures are never downgraded to warnings:
+   * pinned mode depends on knowing exactly which analysis this scan produced.
+   */
+  async waitForCeTask(ceTaskId: string): Promise<string> {
+    const { maxWaitTime, pollingInterval } = this.config;
+    const startTime = Date.now();
+    const maxWaitMs = maxWaitTime * 1000;
+    const pollMs = pollingInterval * 1000;
+
+    core.info(`Waiting for SonarQube task ${ceTaskId}...`);
+    core.info(`Timeout: ${maxWaitTime}s, Poll interval: ${pollingInterval}s`);
+
+    while (true) {
+      const task = await this.getTask(ceTaskId);
+
+      if (task.status === TASK_STATUS.SUCCESS) {
+        if (!task.analysisId) {
+          throw new SonarQubeError(
+            `Task ${ceTaskId} succeeded without an analysisId`,
+            "TASK_FAILED",
+          );
+        }
+        core.info(`✓ Task ${ceTaskId} completed (analysis ${task.analysisId})`);
+        return task.analysisId;
+      }
+
+      if (task.status === TASK_STATUS.FAILED) {
+        throw new SonarQubeError(
+          `SonarQube task ${ceTaskId} failed`,
+          "TASK_FAILED",
+        );
+      }
+
+      if (task.status === TASK_STATUS.CANCELED) {
+        throw new SonarQubeError(
+          `SonarQube task ${ceTaskId} was canceled`,
+          "TASK_FAILED",
+        );
+      }
+
+      if (Date.now() - startTime >= maxWaitMs) {
+        throw new SonarQubeError(
+          `Timed out after ${maxWaitTime}s waiting for SonarQube task ${ceTaskId}`,
+          "TASK_TIMEOUT",
+        );
+      }
+
+      core.info(
+        `Status: ${task.status ?? "UNKNOWN"} (${Math.round((Date.now() - startTime) / 1000)}s elapsed)`,
+      );
+      await sleep(pollMs);
+    }
+  }
+
+  /**
+   * Latest analysis of the project's main branch, with its commit revision.
+   * Returns undefined when the project has no analysis yet.
+   */
+  async fetchLatestAnalysis(): Promise<LatestAnalysis | undefined> {
+    try {
+      const response = await this.withRetry(
+        () =>
+          this.client.get(API_ENDPOINTS.PROJECT_ANALYSES, {
+            params: { project: this.projectKey, ps: 1 },
+          }),
+        "fetching latest analysis",
+      );
+
+      const analyses = response.data?.analyses;
+      if (!Array.isArray(analyses)) {
+        throw createValidationError(
+          "Unexpected response from /api/project_analyses/search (missing 'analyses')",
+          response.data,
+        );
+      }
+
+      const latest = analyses[0];
+      if (!isRecord(latest) || typeof latest.key !== "string") {
+        return undefined;
+      }
+
+      return {
+        key: latest.key,
+        revision:
+          typeof latest.revision === "string" ? latest.revision : undefined,
+      };
+    } catch (error) {
+      throw error instanceof SonarQubeError
+        ? error
+        : this.handleError(error, "fetching latest analysis");
+    }
   }
 
   /**
@@ -378,6 +777,12 @@ export class SonarQubeClient {
         "counting issues",
       );
       const normalized = normalizeIssuesResponse(response.data);
+      if (normalized.pagingTotal === undefined && this.config.pinToAnalysis) {
+        throw new SonarQubeError(
+          "SonarQube response is missing paging.total; a pinned export cannot be verified as complete",
+          "INCOMPLETE_FETCH",
+        );
+      }
       return normalized.pagingTotal ?? 0;
     } catch (error) {
       throw error instanceof SonarQubeError
@@ -403,6 +808,12 @@ export class SonarQubeClient {
 
     while (true) {
       if (page > MAX_PAGES) {
+        if (this.config.pinToAnalysis) {
+          throw new SonarQubeError(
+            `Reached maximum page limit (${MAX_PAGES}) before the window was complete`,
+            "INCOMPLETE_FETCH",
+          );
+        }
         core.warning(
           `Reached maximum page limit (${MAX_PAGES}). Some issues may be missing.`,
         );
@@ -454,6 +865,21 @@ export class SonarQubeClient {
         throw error instanceof SonarQubeError
           ? error
           : this.handleError(error, "fetching issues");
+      }
+    }
+
+    if (this.config.pinToAnalysis) {
+      if (!totalKnown) {
+        throw new SonarQubeError(
+          "SonarQube response is missing paging.total; a pinned export cannot be verified as complete",
+          "INCOMPLETE_FETCH",
+        );
+      }
+      if (allIssues.length < total) {
+        throw new SonarQubeError(
+          `Collected ${allIssues.length} of ${total} issues in a window`,
+          "INCOMPLETE_FETCH",
+        );
       }
     }
 
@@ -537,6 +963,12 @@ export class SonarQubeClient {
     depth: number,
   ): Promise<CollectedIssues> {
     if (depth >= MAX_DATE_BISECT_DEPTH) {
+      if (this.config.pinToAnalysis) {
+        throw new SonarQubeError(
+          `Date bisection reached maximum depth (${MAX_DATE_BISECT_DEPTH}) before the window was complete`,
+          "INCOMPLETE_FETCH",
+        );
+      }
       core.warning(
         `Date bisection reached maximum depth (${MAX_DATE_BISECT_DEPTH}). ` +
           `Fetching first ${SONARQUBE_MAX_RESULTS} issues from this window.`,
@@ -546,6 +978,12 @@ export class SonarQubeClient {
 
     const bounds = await this.discoverDateBounds(baseParams);
     if (!bounds) {
+      if (this.config.pinToAnalysis) {
+        throw new SonarQubeError(
+          "Could not determine issue date bounds; a pinned export cannot be verified as complete",
+          "INCOMPLETE_FETCH",
+        );
+      }
       return this.fetchIssuesWindow(baseParams);
     }
 
@@ -553,6 +991,12 @@ export class SonarQubeClient {
     const newestMs = new Date(bounds.newest).getTime();
 
     if (oldestMs >= newestMs) {
+      if (this.config.pinToAnalysis) {
+        throw new SonarQubeError(
+          "All issues in a window share the same timestamp; a pinned export cannot be verified as complete",
+          "INCOMPLETE_FETCH",
+        );
+      }
       core.warning(
         `All issues in window share the same timestamp. ` +
           `Fetching first ${SONARQUBE_MAX_RESULTS} issues.`,
@@ -653,6 +1097,28 @@ export class SonarQubeClient {
     return params;
   }
 
+  /**
+   * /api/hotspots/search takes `project` (min 2026.4); it does not accept
+   * `componentKeys` and `projectKey` is a different parameter.
+   */
+  private buildHotspotsParams(page: number): HotspotsSearchParams {
+    const params: HotspotsSearchParams = {
+      project: this.projectKey,
+      ps: MAX_PAGE_SIZE,
+      p: page,
+    };
+
+    if (!this.config.includeResolved) {
+      params.status = "TO_REVIEW";
+    }
+
+    if (this.config.branch) {
+      params.branch = this.config.branch;
+    }
+
+    return params;
+  }
+
   private mergeIntoMap<T extends { key?: string }>(
     map: Map<string, T>,
     items: T[],
@@ -682,7 +1148,8 @@ export class SonarQubeClient {
     const BATCH_SIZE = 5;
     let failedCount = 0;
 
-    this._rulesFetchedTotal = ruleKeys.length;
+    // Accumulates across calls: fetchAllIssues and fetchHotspots both report.
+    this._rulesFetchedTotal += ruleKeys.length;
 
     for (let i = 0; i < ruleKeys.length; i += BATCH_SIZE) {
       const batch = ruleKeys.slice(i, i + BATCH_SIZE);
@@ -708,8 +1175,14 @@ export class SonarQubeClient {
                 langName: rule.langName,
                 htmlDesc: rule.htmlDesc,
                 mdDesc: rule.mdDesc,
+                descriptionSections: normalizeDescriptionSections(
+                  rule.descriptionSections,
+                ),
                 severity: rule.severity,
                 type: rule.type,
+                impacts: rule.impacts,
+                cleanCodeAttribute: rule.cleanCodeAttribute,
+                cleanCodeAttributeCategory: rule.cleanCodeAttributeCategory,
               });
               this._rulesFetchedSuccess++;
             }
@@ -726,6 +1199,38 @@ export class SonarQubeClient {
         `Could not fetch details for ${failedCount}/${ruleKeys.length} rules. ` +
           `Affected rules will use basic metadata from the issues response.`,
       );
+    }
+  }
+
+  private async getTask(ceTaskId: string): Promise<CeTask> {
+    try {
+      const response = await this.withRetry(
+        () =>
+          this.client.get(API_ENDPOINTS.CE_TASK, { params: { id: ceTaskId } }),
+        `fetching task ${ceTaskId}`,
+      );
+
+      const task = response.data?.task;
+      if (!isRecord(task)) {
+        throw new SonarQubeError(
+          "Unexpected response from /api/ce/task (missing 'task')",
+          "TASK_FAILED",
+        );
+      }
+
+      return task as CeTask;
+    } catch (error) {
+      if (error instanceof SonarQubeError) {
+        if (error.statusCode === 404) {
+          throw new SonarQubeError(
+            `SonarQube task ${ceTaskId} not found`,
+            "TASK_NOT_FOUND",
+            404,
+          );
+        }
+        throw error;
+      }
+      throw this.handleError(error, `fetching task ${ceTaskId}`);
     }
   }
 

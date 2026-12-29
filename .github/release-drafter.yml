@@ -7,101 +7,98 @@ template: |
 
   **Full Changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION
 categories:
-  - title: "🚀 Features"
-    labels:
-      - "type:feature"
-    exclude-labels:
-      - "type:bug"
-      - "type:chore"
-      - "type:docs"
-      - "type:spike"
-      - "tech-debt"
-      - "dependencies"
-  - title: "🐛 Bug Fixes"
-    labels:
-      - "type:bug"
-    exclude-labels:
-      - "type:feature"
-      - "type:chore"
-      - "type:docs"
-      - "type:spike"
-      - "tech-debt"
-      - "dependencies"
-  - title: "🧰 Maintenance"
-    labels:
-      - "type:chore"
-      - "tech-debt"
-    exclude-labels:
-      - "type:feature"
-      - "type:bug"
-      - "type:docs"
-      - "type:spike"
-      - "dependencies"
-  - title: "📝 Documentation"
-    labels:
-      - "type:docs"
-    exclude-labels:
-      - "type:feature"
-      - "type:bug"
-      - "type:chore"
-      - "type:spike"
-      - "tech-debt"
-      - "dependencies"
-  - title: "🔬 Spikes & Research"
-    labels:
-      - "type:spike"
-    exclude-labels:
-      - "type:feature"
-      - "type:bug"
-      - "type:chore"
-      - "type:docs"
-      - "tech-debt"
-      - "dependencies"
+  # Order matters: exclusive stops later categories, so dependencies win over chore.
   - title: "⬆️ Dependency Updates"
-    labels:
-      - "dependencies"
-    exclude-labels:
-      - "type:feature"
-      - "type:bug"
-      - "type:chore"
-      - "type:docs"
-      - "type:spike"
-      - "tech-debt"
+    exclusive: true
+    when:
+      label: "dependencies"
+  - title: "🚀 Features"
+    exclusive: true
+    semver-increment: minor
+    when:
+      label: "type:feature"
+  - title: "🐛 Bug Fixes"
+    exclusive: true
+    when:
+      label: "type:bug"
+  - title: "📝 Documentation"
+    exclusive: true
+    when:
+      label: "type:docs"
+  - title: "🔬 Spikes & Research"
+    exclusive: true
+    when:
+      label: "type:spike"
+  - title: "🧰 Maintenance"
+    exclusive: true
+    when:
+      labels:
+        - "type:chore"
+        - "tech-debt"
+  - type: "version-resolver"
+    semver-increment: "major"
+    when:
+      label: "breaking"
+  - type: "version-resolver"
+    semver-increment: "patch"
 change-template: "- $TITLE (#$NUMBER) @$AUTHOR"
 change-title-escapes: '\<*_&'
+sync-labels: true
 autolabeler:
-  - label: "type:feature"
-    title:
-      - '/^feat(\(.+\))?!?:/i'
-  - label: "type:bug"
-    title:
-      - '/^fix(\(.+\))?!?:/i'
-  - label: "type:docs"
-    title:
-      - '/^docs(\(.+\))?!?:/i'
-  - label: "type:chore"
-    title:
-      - '/^(chore|refactor|test|build|ci|perf|style)(\(.+\))?!?:/i'
-  - label: "type:spike"
-    title:
-      - '/^spike(\(.+\))?!?:/i'
+  # Breaking first so `feat!:` keeps both labels; type rules stop later matches.
   - label: "breaking"
     title:
       - '/^[a-z]+(\(.+\))?!:/i'
-  - label: "dependencies"
-    author:
-      - "dependabot[bot]"
-      - "dependabot-preview[bot]"
-version-resolver:
-  major:
-    labels:
-      - "breaking"
-  minor:
-    labels:
-      - "type:feature"
-  patch:
-    labels:
-      - "type:bug"
+  - labels:
+      - "dependencies"
       - "type:chore"
-      - "type:docs"
-  default: patch
+    stop-on-match: true
+    branch:
+      - '/^dependabot\//'
+    title:
+      - '/^deps(\(.+\))?!?:/i'
+  - label: "type:feature"
+    stop-on-match: true
+    title:
+      - '/^feat(\(.+\))?!?:/i'
+  - label: "type:bug"
+    stop-on-match: true
+    title:
+      - '/^fix(\(.+\))?!?:/i'
+  - label: "type:docs"
+    stop-on-match: true
+    title:
+      - '/^docs(\(.+\))?!?:/i'
+  - label: "type:spike"
+    stop-on-match: true
+    title:
+      - '/^spike(\(.+\))?!?:/i'
+  - label: "type:chore"
+    stop-on-match: true
+    title:
+      - '/^(chore|refactor|test|build|ci|perf|style)(\(.+\))?!?:/i'
+  # Path fallback for titles without a conventional prefix.
+  - label: "type:docs"
+    files:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE*"
+      - "SECURITY.md"
+  - label: "type:chore"
+    files:
+      - ".github/**"
+      - ".husky/**"
+      - "action.yml"
+      - "eslint.config.*"
+      - "package.json"
+      - "package-lock.json"
+      - "skills-lock.json"
+      - "sonar-project.properties"
+      - "tsconfig*.json"
+      - "vitest.config.*"
+      - "dist/**"
+      - "lib/**"
+      - "tests/**"
+  - label: "type:feature"
+    files:
+      - "src/**"

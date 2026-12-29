@@ -23,6 +23,15 @@ import {
   filterIssuesByChangedFiles,
   filterComponentsByIssues,
 } from "./pr-files";
+import {
+  PinError,
+  PinnedIdentity,
+  ReportTaskMetadata,
+  checkPinnedRun,
+  readReportTask,
+  resolvePinnedAnalysis,
+  verifyPinnedIdentity,
+} from "./pin";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main Entry Point
@@ -38,6 +47,13 @@ export async function run(): Promise<void> {
 
     maybeWarnAboutProjectKey(config);
 
+    // Pinned mode rejects config-level problems before any API call.
+    let pinnedMetadata: ReportTaskMetadata | undefined;
+    if (config.pinToAnalysis) {
+      checkPinnedRun(config);
+      pinnedMetadata = readReportTask(config);
+    }
+
     // Run pre-flight checks (connectivity, token, project key)
     if (!config.skipPreflight) {
       await validateConfig(config);
@@ -49,7 +65,14 @@ export async function run(): Promise<void> {
     // Create client and fetch issues
     const client = new SonarQubeClient(config);
 
-    if (config.waitForProcessing) {
+    let pinnedIdentity: PinnedIdentity | undefined;
+    if (pinnedMetadata) {
+      pinnedIdentity = await resolvePinnedAnalysis(
+        client,
+        config,
+        pinnedMetadata,
+      );
+    } else if (config.waitForProcessing) {
       await client.waitForProcessing();
     } else if (config.processingDelay > 0) {
       await client.applyProcessingDelay();
@@ -57,6 +80,21 @@ export async function run(): Promise<void> {
 
     core.info("Fetching issues from SonarQube...");
     let data = await client.fetchAllIssues();
+
+    if (config.includeHotspots) {
+      core.info("Merging Security Hotspots into the result...");
+      const hotspots = await client.fetchHotspots();
+      data = {
+        ...data,
+        issues: [...data.issues, ...hotspots.issues],
+        components: mergeByKey(data.components, hotspots.components),
+        rules: mergeByKey(data.rules, hotspots.rules),
+      };
+    }
+
+    if (pinnedIdentity) {
+      await verifyPinnedIdentity(client, config, pinnedIdentity);
+    }
 
     // Apply severity filter if configured
     let filteredCount = 0;
@@ -115,6 +153,9 @@ export async function run(): Promise<void> {
 
     // Write output file
     writeOutput(config.outputFile, sarif);
+
+    // Only report success after the verified SARIF is on disk.
+    core.setOutput("export-status", "ok");
 
     // Collect SARIF file size after write
     const sarifFileSizeBytes = getSarifFileSize(config.outputFile);
@@ -220,6 +261,18 @@ function maybeWarnAboutProjectKey(config: ActionConfig): void {
   );
 }
 
+/** Merge incoming items into an existing list, keeping the first entry per key. */
+function mergeByKey<T extends { key: string }>(
+  existing: T[],
+  incoming: T[],
+): T[] {
+  const map = new Map(existing.map((item) => [item.key, item]));
+  for (const item of incoming) {
+    if (!map.has(item.key)) map.set(item.key, item);
+  }
+  return Array.from(map.values());
+}
+
 function writeOutput(outputFile: string, sarif: object): void {
   const outputDir = path.dirname(outputFile);
 
@@ -255,9 +308,9 @@ async function writeSummary(
     .filter(([_, count]) => count > 0)
     .map(([sev, count]) => [sev, count.toString()]);
 
-  const typeRows = Object.entries(stats.byType)
+  const qualityRows = Object.entries(stats.bySoftwareQuality)
     .filter(([_, count]) => count > 0)
-    .map(([type, count]) => [type, count.toString()]);
+    .map(([quality, count]) => [quality, count.toString()]);
 
   const sarifSizeKb = (metrics.sarifFileSizeBytes / 1024).toFixed(1);
   const processingTimeSec = (metrics.processingTimeMs / 1000).toFixed(1);
@@ -282,13 +335,13 @@ async function writeSummary(
       ],
       ...severityRows,
     ])
-    .addHeading("By Type", 3)
+    .addHeading("By Software Quality", 3)
     .addTable([
       [
-        { data: "Type", header: true },
+        { data: "Quality", header: true },
         { data: "Count", header: true },
       ],
-      ...typeRows,
+      ...qualityRows,
     ])
     .addHeading("Pipeline Metrics", 3)
     .addTable([
@@ -310,14 +363,41 @@ async function writeSummary(
     .write();
 }
 
+function isPinnedMode(): boolean {
+  return core.getInput("pin-to-analysis") === "true";
+}
+
+function setPinnedFailureStatus(error: SonarQubeError): void {
+  if (!isPinnedMode()) return;
+
+  if (error.code === "INCOMPLETE_FETCH") {
+    core.setOutput("export-status", "incomplete-fetch");
+  } else if (error.statusCode === 403 || error.code === "PERMISSION_DENIED") {
+    core.setOutput("export-status", "permission-denied");
+  } else if (error.code.startsWith("TASK_")) {
+    core.setOutput("export-status", "task-failed");
+  }
+}
+
 function handleError(error: unknown): void {
+  if (error instanceof PinError) {
+    core.setOutput("export-status", error.status);
+    core.error(`[${error.status}] ${error.message}`);
+    core.setFailed(error.message);
+    return;
+  }
+
   if (error instanceof SonarQubeError) {
+    setPinnedFailureStatus(error);
     error.log();
     core.setFailed(error.message);
     return;
   }
 
   if (error instanceof ConfigError) {
+    if (isPinnedMode() && error.field === "report-task-path") {
+      core.setOutput("export-status", "invalid-metadata");
+    }
     core.error(`Configuration error in '${error.field}': ${error.message}`);
     core.setFailed(error.message);
     return;

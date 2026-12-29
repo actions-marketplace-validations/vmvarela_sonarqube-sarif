@@ -2,10 +2,20 @@
  * SonarQube API types based on /api/issues/search endpoint
  */
 
+export type SoftwareQuality = "MAINTAINABILITY" | "RELIABILITY" | "SECURITY";
+
+export type ImpactSeverity = "INFO" | "LOW" | "MEDIUM" | "HIGH" | "BLOCKER";
+
+export interface SonarQubeImpact {
+  softwareQuality: SoftwareQuality;
+  severity: ImpactSeverity;
+}
+
 export interface SonarQubeIssue {
   key: string;
   rule: string;
-  severity: "BLOCKER" | "CRITICAL" | "MAJOR" | "MINOR" | "INFO";
+  /** Legacy pre-impacts severity. Hotspots carry impacts only, so optional. */
+  severity?: "BLOCKER" | "CRITICAL" | "MAJOR" | "MINOR" | "INFO";
   component: string;
   project: string;
   line?: number;
@@ -29,6 +39,7 @@ export interface SonarQubeIssue {
     }>;
   }>;
   status: string;
+  resolution?: string;
   message: string;
   effort?: string;
   debt?: string;
@@ -37,6 +48,15 @@ export interface SonarQubeIssue {
   creationDate?: string;
   updateDate?: string;
   type: "BUG" | "VULNERABILITY" | "CODE_SMELL" | "SECURITY_HOTSPOT";
+  impacts?: SonarQubeImpact[];
+  cleanCodeAttribute?: string;
+  cleanCodeAttributeCategory?: string;
+}
+
+export interface RuleDescriptionSection {
+  key: string;
+  content: string;
+  context?: string;
 }
 
 export interface SonarQubeRule {
@@ -47,8 +67,14 @@ export interface SonarQubeRule {
   langName?: string;
   htmlDesc?: string;
   mdDesc?: string;
+  descriptionSections?:
+    | RuleDescriptionSection[]
+    | { descriptionSections: RuleDescriptionSection[] };
   severity?: string;
   type?: string;
+  impacts?: SonarQubeImpact[];
+  cleanCodeAttribute?: string;
+  cleanCodeAttributeCategory?: string;
 }
 
 export interface SonarQubeComponent {
@@ -72,4 +98,39 @@ export interface SonarQubeSearchResponse {
   issues: SonarQubeIssue[];
   components: SonarQubeComponent[];
   rules: SonarQubeRule[];
+}
+
+/**
+ * Security Hotspot from /api/hotspots/search. The endpoint is deprecated as of
+ * SonarQube 2026.4 and returns no `rules[]`; rule details come from
+ * /api/rules/show.
+ */
+export interface SonarQubeHotspot {
+  key: string;
+  component: string;
+  project: string;
+  securityCategory?: string;
+  vulnerabilityProbability: "HIGH" | "MEDIUM" | "LOW";
+  ruleKey?: string;
+  status: "TO_REVIEW" | "REVIEWED";
+  resolution?: string;
+  line?: number;
+  textRange?: SonarQubeIssue["textRange"];
+  message: string;
+  flows?: SonarQubeIssue["flows"];
+  messageFormattings?: unknown[];
+  assignee?: string;
+  author?: string;
+  creationDate?: string;
+  updateDate?: string;
+}
+
+export interface HotspotsSearchResponse {
+  hotspots: SonarQubeHotspot[];
+  components: SonarQubeComponent[];
+  paging: {
+    pageIndex: number;
+    pageSize: number;
+    total: number;
+  };
 }

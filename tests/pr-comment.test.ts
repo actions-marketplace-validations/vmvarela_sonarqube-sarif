@@ -5,7 +5,7 @@ import {
   writePrComment,
 } from "../src/pr-comment";
 import { ConversionStats } from "../src/stats";
-import { ActionConfig, DEFAULT_CONFIG } from "../src/config";
+import { ActionConfig } from "../src/config";
 
 // Mock @actions/core
 vi.mock("@actions/core", () => ({
@@ -46,17 +46,17 @@ describe("pr-comment", () => {
     components: 3,
     bySeverity: {
       BLOCKER: 1,
-      CRITICAL: 2,
-      MAJOR: 3,
-      MINOR: 2,
+      HIGH: 2,
+      MEDIUM: 3,
+      LOW: 2,
       INFO: 2,
     },
-    byType: {
-      BUG: 3,
-      VULNERABILITY: 2,
-      CODE_SMELL: 4,
-      SECURITY_HOTSPOT: 1,
+    bySoftwareQuality: {
+      RELIABILITY: 3,
+      SECURITY: 3,
+      MAINTAINABILITY: 4,
     },
+    hotspots: 0,
     filtered: 0,
   };
 
@@ -74,6 +74,7 @@ describe("pr-comment", () => {
     processingDelay: 0,
     minSeverity: "INFO",
     includeResolved: false,
+    includeHotspots: false,
     prComment: true,
     failOnSeverity: undefined,
     githubToken: "test-token",
@@ -99,10 +100,10 @@ describe("pr-comment", () => {
       expect(markdown).toContain("| Files Affected | 3 |");
       expect(markdown).toContain("### By Severity");
       expect(markdown).toContain("| BLOCKER | 1 |");
-      expect(markdown).toContain("| CRITICAL | 2 |");
-      expect(markdown).toContain("### By Type");
-      expect(markdown).toContain("| BUG | 3 |");
-      expect(markdown).toContain("| VULNERABILITY | 2 |");
+      expect(markdown).toContain("| HIGH | 2 |");
+      expect(markdown).toContain("### By Software Quality");
+      expect(markdown).toContain("| RELIABILITY | 3 |");
+      expect(markdown).toContain("| SECURITY | 3 |");
       expect(markdown).toContain("🔒 [View in Security Tab]");
       expect(markdown).toContain(
         "https://github.com/test-owner/test-repo/security/code-scanning",
@@ -119,7 +120,7 @@ describe("pr-comment", () => {
       const statsWithFiltered = { ...mockStats, filtered: 5 };
       const configWithMinSeverity = {
         ...mockConfig,
-        minSeverity: "MAJOR" as const,
+        minSeverity: "MEDIUM" as const,
       };
       const markdown = formatSummaryMarkdown(
         statsWithFiltered,
@@ -127,7 +128,7 @@ describe("pr-comment", () => {
       );
 
       expect(markdown).toContain("5 issues were filtered out");
-      expect(markdown).toContain("below MAJOR severity threshold");
+      expect(markdown).toContain("below MEDIUM severity threshold");
     });
 
     it("shows success message when no issues", () => {
@@ -137,17 +138,17 @@ describe("pr-comment", () => {
         components: 0,
         bySeverity: {
           BLOCKER: 0,
-          CRITICAL: 0,
-          MAJOR: 0,
-          MINOR: 0,
+          HIGH: 0,
+          MEDIUM: 0,
+          LOW: 0,
           INFO: 0,
         },
-        byType: {
-          BUG: 0,
-          VULNERABILITY: 0,
-          CODE_SMELL: 0,
-          SECURITY_HOTSPOT: 0,
+        bySoftwareQuality: {
+          RELIABILITY: 0,
+          SECURITY: 0,
+          MAINTAINABILITY: 0,
         },
+        hotspots: 0,
         filtered: 0,
       };
 
@@ -157,31 +158,31 @@ describe("pr-comment", () => {
       expect(markdown).toContain("Your code looks clean");
     });
 
-    it("omits severity section when all counts are zero", () => {
+    it("omits severity and quality sections when all counts are zero", () => {
       const emptyStats: ConversionStats = {
         totalIssues: 0,
         uniqueRules: 0,
         components: 0,
         bySeverity: {
           BLOCKER: 0,
-          CRITICAL: 0,
-          MAJOR: 0,
-          MINOR: 0,
+          HIGH: 0,
+          MEDIUM: 0,
+          LOW: 0,
           INFO: 0,
         },
-        byType: {
-          BUG: 0,
-          VULNERABILITY: 0,
-          CODE_SMELL: 0,
-          SECURITY_HOTSPOT: 0,
+        bySoftwareQuality: {
+          RELIABILITY: 0,
+          SECURITY: 0,
+          MAINTAINABILITY: 0,
         },
+        hotspots: 0,
         filtered: 0,
       };
 
       const markdown = formatSummaryMarkdown(emptyStats, mockConfig);
 
       expect(markdown).not.toContain("### By Severity");
-      expect(markdown).not.toContain("### By Type");
+      expect(markdown).not.toContain("### By Software Quality");
     });
   });
 
@@ -199,7 +200,7 @@ describe("pr-comment", () => {
       });
 
       const result = await findExistingComment(
-        octokit as any,
+        octokit,
         "owner",
         "repo",
         123,
@@ -233,7 +234,7 @@ describe("pr-comment", () => {
         .mockResolvedValueOnce({ data: page2 });
 
       const result = await findExistingComment(
-        octokit as any,
+        octokit,
         "owner",
         "repo",
         123,
@@ -272,7 +273,7 @@ describe("pr-comment", () => {
         .mockResolvedValueOnce({ data: [] }); // page 2 empty → stop
 
       const result = await findExistingComment(
-        octokit as any,
+        octokit,
         "owner",
         "repo",
         123,
@@ -294,7 +295,7 @@ describe("pr-comment", () => {
       });
 
       const result = await findExistingComment(
-        octokit as any,
+        octokit,
         "owner",
         "repo",
         123,
@@ -311,7 +312,7 @@ describe("pr-comment", () => {
       mockListComments.mockRejectedValueOnce(new Error("API error"));
 
       const result = await findExistingComment(
-        octokit as any,
+        octokit,
         "owner",
         "repo",
         123,
